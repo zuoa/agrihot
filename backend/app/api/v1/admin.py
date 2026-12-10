@@ -3,7 +3,7 @@ from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...config import settings
@@ -113,22 +113,18 @@ async def overview(
     _: None = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> OverviewOut:
-    items = (await session.execute(select(func.count(Item.id)))).scalar_one()
-    selected = (
-        await session.execute(select(func.count(Item.id)).where(Item.is_selected.is_(True)))
-    ).scalar_one()
-    dailies = (await session.execute(select(func.count(Daily.id)))).scalar_one()
-    tags = (await session.execute(select(func.count(Tag.id)))).scalar_one()
-    missing_content = (
+    items, selected, missing_content, unscored = (
         await session.execute(
-            select(func.count(Item.id)).where(
-                or_(Item.content.is_(None), Item.content == "")
+            select(
+                func.count(Item.id),
+                func.count(case((Item.is_selected.is_(True), 1))),
+                func.count(case((or_(Item.content.is_(None), Item.content == ""), 1))),
+                func.count(case((Item.score.is_(None), 1))),
             )
         )
-    ).scalar_one()
-    unscored = (
-        await session.execute(select(func.count(Item.id)).where(Item.score.is_(None)))
-    ).scalar_one()
+    ).one()
+    dailies = (await session.execute(select(func.count(Daily.id)))).scalar_one()
+    tags = (await session.execute(select(func.count(Tag.id)))).scalar_one()
     tz = settings.daily_timezone
     schedulers = {
         "sources_fetch": SchedulerInfoOut(

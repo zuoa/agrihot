@@ -4,12 +4,12 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, load_only, noload, raiseload, selectinload
 
 from ...database import get_detail_session, get_session
-from ...models import Daily, Item, ItemClassification, PaperMeta, Tag
+from ...models import Daily, Item, ItemClassification, PaperMeta, PaperPdf, Tag
 from ...schemas import (DailyListItem, DailyListOut, DailyOut, DailySummaryOut,
                         DirectionOut, ItemListOut, ItemOut, ItemSummaryListOut,
                         ItemSummaryOut, PaperAuthorOut, PaperCardOut,
@@ -28,8 +28,12 @@ router = APIRouter(prefix="/api/v1", tags=["public"])
 async def download_paper_pdf(item_id: int, session: AsyncSession = Depends(get_detail_session)):
     from ...services.paper_pdf import pdf_path
 
-    item = await session.get(Item, item_id)
-    path = pdf_path(item.pdf.sha256) if item and item.pdf and item.pdf.status == "ready" and item.pdf.sha256 else None
+    row = (
+        await session.execute(
+            select(PaperPdf.status, PaperPdf.sha256).where(PaperPdf.item_id == item_id)
+        )
+    ).one_or_none()
+    path = pdf_path(row.sha256) if row and row.status == "ready" and row.sha256 else None
     if path is None:
         raise HTTPException(status_code=404, detail="论文 PDF 尚不可下载")
     return FileResponse(path, media_type="application/pdf", filename=f"paper-{item_id}.pdf")
@@ -210,12 +214,12 @@ async def list_items(
         "items", mode, window, category, tag, tags, match, direction, topic,
         tuple(sorted(set(technologies))), q, page, page_size, compact,
     )
-    return await read_cache.get(cache_key, load)
+    return await read_cache.get_json(cache_key, load)
 
 
 @router.get("/taxonomy")
 async def get_taxonomy():
-    return await read_cache.get(("taxonomy",), taxonomy_service.tree, ttl=120, stale_ttl=600)
+    return await read_cache.get_json(("taxonomy", "json"), taxonomy_service.tree, ttl=120, stale_ttl=600)
 
 
 @router.get("/taxonomy/facets")
@@ -225,7 +229,7 @@ async def get_topic_facets(topic: str | None = None, category: str | None = None
         return await taxonomy_service.facets(session, topic, category, technologies)
 
     try:
-        return await read_cache.get(
+        return await read_cache.get_json(
             ("facets", topic, category, tuple(sorted(set(technologies)))),
             load,
             ttl=120,
@@ -282,23 +286,26 @@ async def list_related_items(
             similar=[_to_item_out(i, compact=compact) for i in neighbors],
         )
 
-    return await read_cache.get(("related", item_id, compact), load, ttl=300, stale_ttl=600, pool="heavy")
+    return await read_cache.get_json(("related", item_id, compact), load, ttl=300, stale_ttl=600, pool="heavy")
 
 
 @router.post("/items/{item_id}/view", response_model=ViewOut)
 async def record_item_view(
     item_id: int, session: AsyncSession = Depends(get_session)
 ) -> ViewOut:
-    item = await session.get(Item, item_id)
-    if item is None:
+    # Single atomic UPDATE ... RETURNING avoids loading content/relationships twice.
+    new_count = (
+        await session.execute(
+            update(Item)
+            .where(Item.id == item_id)
+            .values(view_count=Item.view_count + 1)
+            .returning(Item.view_count)
+        )
+    ).scalar_one_or_none()
+    if new_count is None:
         raise _item_404()
-    # 原子自增避免并发丢失；是否计为阅读由前端在可见停留后调用本接口决定
-    await session.execute(
-        update(Item).where(Item.id == item_id).values(view_count=Item.view_count + 1)
-    )
     await session.commit()
-    await session.refresh(item)
-    return ViewOut(view_count=item.view_count)
+    return ViewOut(view_count=int(new_count))
 
 
 @router.get("/stats", response_model=StatsOut)
@@ -306,24 +313,21 @@ async def site_stats() -> StatsOut:
     async def load(session):
         return await _site_stats(session)
 
-    return await read_cache.get(("stats",), load)
+    return await read_cache.get_json(("stats",), load)
 
 
 async def _site_stats(session) -> StatsOut:
-    items, views, since = (
+    items, views, since, selected, sources = (
         await session.execute(
             select(
                 func.count(Item.id),
                 func.coalesce(func.sum(Item.view_count), 0),
                 func.min(Item.created_at),
+                func.count(case((Item.is_selected.is_(True), 1))),
+                func.count(func.distinct(case((Item.source_name != "", Item.source_name)))),
             )
         )
     ).one()
-    selected = (
-        await session.execute(
-            select(func.count(Item.id)).where(Item.is_selected.is_(True))
-        )
-    ).scalar_one()
     cat_rows = (
         await session.execute(
             select(Item.category, func.count(Item.id)).group_by(Item.category)
@@ -331,13 +335,6 @@ async def _site_stats(session) -> StatsOut:
     ).all()
     dailies = (await session.execute(select(func.count(Daily.id)))).scalar_one()
     tags = (await session.execute(select(func.count(Tag.id)))).scalar_one()
-    sources = (
-        await session.execute(
-            select(func.count(func.distinct(Item.source_name))).where(
-                Item.source_name != ""
-            )
-        )
-    ).scalar_one()
     return StatsOut(
         items=items,
         by_category={name: count for name, count in cat_rows},
@@ -363,7 +360,7 @@ async def list_paper_directions() -> list[DirectionOut]:
         ).all()
         return [DirectionOut(name=name, count=count) for name, count in rows]
 
-    return await read_cache.get(("paper-directions",), load, ttl=120)
+    return await read_cache.get_json(("paper-directions",), load, ttl=120)
 
 
 @router.get("/topics", response_model=TopicOut | TopicSummaryOut)
@@ -399,7 +396,7 @@ async def get_topic(
             similar=[_to_item_out(i, compact=compact) for i in neighbors],
         )
 
-    return await read_cache.get(("topic", name, page, page_size, compact), load, ttl=120, stale_ttl=600, pool="heavy")
+    return await read_cache.get_json(("topic", name, page, page_size, compact), load, ttl=120, stale_ttl=600, pool="heavy")
 
 
 @router.get("/tags", response_model=list[TagOut])
@@ -416,7 +413,7 @@ async def list_tags() -> list[TagOut]:
         ).all()
         return [TagOut(name=name, count=count) for name, count in rows]
 
-    return await read_cache.get(("tags",), load)
+    return await read_cache.get_json(("tags",), load)
 
 
 @router.get("/dailies", response_model=DailyListOut)
@@ -447,7 +444,7 @@ async def list_dailies(
             ],
         )
 
-    return await read_cache.get(("dailies", page, page_size), load)
+    return await read_cache.get_json(("dailies", page, page_size), load)
 
 
 async def _daily_out(
@@ -477,7 +474,7 @@ async def latest_daily(
             raise HTTPException(status_code=404, detail={"title": "Not Found", "status": 404, "detail": "暂无日报"})
         return await _daily_out(d, session, compact=compact)
 
-    return await read_cache.get(("daily-latest", compact), load)
+    return await read_cache.get_json(("daily-latest", compact), load)
 
 
 @router.get("/dailies/{day}", response_model=DailyOut | DailySummaryOut)
@@ -492,4 +489,4 @@ async def get_daily(
             raise HTTPException(status_code=404, detail={"title": "Not Found", "status": 404, "detail": "该日期暂无日报"})
         return await _daily_out(d, session, compact=compact)
 
-    return await read_cache.get(("daily", day.isoformat(), compact), load)
+    return await read_cache.get_json(("daily", day.isoformat(), compact), load)

@@ -10,20 +10,33 @@ from datetime import timedelta
 
 import jieba
 from sqlalchemy import delete, func, or_, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ..config import settings
-from ..database import SessionLocal
+from ..database import SessionLocal, dialect_insert
 from ..models import Item, SearchChunk, SearchJob, utcnow
 from . import embedding_service
 
 log = logging.getLogger(__name__)
 jieba.setLogLevel(logging.WARNING)
+_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]")
 
 
 def tokens(text: str) -> list[str]:
-    return list(dict.fromkeys(w.lower() for w in jieba.cut_for_search(text) if re.search(r"[\w\u4e00-\u9fff]", w)))
+    return list(dict.fromkeys(w.lower() for w in jieba.cut_for_search(text) if _TOKEN_RE.search(w)))
+
+
+def _fit_utf8_end(text: str, start: int, end: int, max_bytes: int = 2800) -> int:
+    """Largest end in (start, end] whose UTF-8 encoding fits within max_bytes."""
+    if len(text[start:end].encode("utf-8", "replace")) <= max_bytes:
+        return end
+    lo, hi = start + 1, end
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(text[start:mid].encode("utf-8", "replace")) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
 
 
 def chunks_for(item: Item) -> list[str]:
@@ -32,14 +45,13 @@ def chunks_for(item: Item) -> list[str]:
     text = header + ("\n" + item.content if item.content else "")
     chunks, start = [], 0
     while start < len(text):
-        end = min(start + 800, len(text))
-        while len(text[start:end].encode("utf-8")) > 2800:
-            end -= 1
-        if text[start:end].strip():
-            chunks.append(text[start:end])
+        end = _fit_utf8_end(text, start, min(start + 800, len(text)), 2800)
+        piece = text[start:end]
+        if piece.strip():
+            chunks.append(piece)
         if end == len(text):
             break
-        start = end - 100
+        start = max(start + 1, end - 100)
     return chunks
 
 
@@ -49,10 +61,38 @@ def content_hash(chunks: list[str]) -> str:
 
 async def enqueue_backfill(session, force: bool = False) -> int:
     """Insert missing jobs and requeue a changed model. Does not repeat successful calls."""
-    ids = (await session.execute(select(Item.id).outerjoin(SearchJob, SearchJob.item_id == Item.id).where(SearchJob.item_id.is_(None)))).scalars().all()
-    for item_id in ids:
-        insert = pg_insert if session.bind.dialect.name == "postgresql" else sqlite_insert
-        await session.execute(insert(SearchJob).values(item_id=item_id).on_conflict_do_nothing(index_elements=[SearchJob.item_id]))
+    from sqlalchemy import literal
+
+    now = utcnow()
+    missing_select = (
+        select(
+            Item.id,
+            literal(1),
+            literal("pending"),
+            literal(""),
+            literal(""),
+            literal(0),
+            literal(now),
+        )
+        .outerjoin(SearchJob, SearchJob.item_id == Item.id)
+        .where(SearchJob.item_id.is_(None))
+    )
+    inserted = await session.execute(
+        dialect_insert(session.bind.dialect.name, SearchJob)
+        .from_select(
+            [
+                SearchJob.item_id,
+                SearchJob.revision,
+                SearchJob.status,
+                SearchJob.fingerprint,
+                SearchJob.content_hash,
+                SearchJob.attempts,
+                SearchJob.updated_at,
+            ],
+            missing_select,
+        )
+        .on_conflict_do_nothing(index_elements=[SearchJob.item_id])
+    )
     condition = SearchJob.status.in_(["ready", "lexical"])
     if not force:
         condition = condition & (SearchJob.fingerprint != embedding_service.fingerprint())
@@ -60,7 +100,7 @@ async def enqueue_backfill(session, force: bool = False) -> int:
     if force:
         await session.execute(update(SearchJob).where(SearchJob.status == "error").values(status="pending", retry_at=None, attempts=0, revision=SearchJob.revision + 1))
     await session.commit()
-    return len(ids) + updated.rowcount
+    return (inserted.rowcount or 0) + (updated.rowcount or 0)
 
 
 async def process_one(session_factory=SessionLocal) -> bool:

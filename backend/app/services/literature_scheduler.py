@@ -1,40 +1,24 @@
-"""OpenAlex 文献定时拉取：每天业务时区 literature_fetch_time 跑一轮。
-
-与日报调度独立；失败只记日志。新建条目在提交后走 enrich_and_score
-（论文跳过 Jina，做评分 + 结构化卡片）。
-"""
+"""OpenAlex 文献定时拉取：每天业务时区 literature_fetch_time 跑一轮。"""
 from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from ..config import settings
 from ..database import SessionLocal
-from . import content_service, daily_service, job_runner, openalex_service, runtime_settings
+from . import content_service, cron_schedule, openalex_service, runtime_settings
 
 log = logging.getLogger(__name__)
-
 _DEFAULT_TIME = (7, 30)
 
 
 def _parse_fetch_time() -> tuple[int, int]:
-    value = str(runtime_settings.get("literature_fetch_time"))
-    parsed = runtime_settings.parse_hhmm(value, _DEFAULT_TIME)
-    if parsed == _DEFAULT_TIME and runtime_settings.parse_hhmm(value, (99, 99)) == (99, 99):
-        log.warning(
-            "invalid literature_fetch_time %r, falling back to %02d:%02d",
-            value, *_DEFAULT_TIME,
-        )
-    return parsed
+    return cron_schedule.parse_scheduled_hhmm("literature_fetch_time", _DEFAULT_TIME)
 
 
 def _seconds_until_next_run(now: datetime) -> float:
-    hour, minute = _parse_fetch_time()
-    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if target <= now:
-        target += timedelta(days=1)
-    return (target - now).total_seconds()
+    return cron_schedule.seconds_until_hhmm(now, *_parse_fetch_time())
 
 
 async def run_once() -> dict:
@@ -63,24 +47,17 @@ async def run_once() -> dict:
     return stats
 
 
-async def _loop() -> None:
-    while True:
-        delay = _seconds_until_next_run(datetime.now(daily_service.business_tz()))
-        await asyncio.sleep(min(delay, 60))
-        if delay > 60:
-            continue
-        if not runtime_settings.get("literature_fetch_enabled"):
-            continue
-        try:
-            await job_runner.run("literature_fetch")
-        except job_runner.JobBusy:
-            log.info("literature fetch already running, skip this tick")
-        except Exception:
-            log.exception("literature fetch tick failed")
-
-
 def start_literature_scheduler() -> asyncio.Task:
-    task = asyncio.create_task(_loop(), name="literature-scheduler")
+    task = asyncio.create_task(
+        cron_schedule.run_daily_job_loop(
+            job_name="literature_fetch",
+            enabled_key="literature_fetch_enabled",
+            time_key="literature_fetch_time",
+            default_time=_DEFAULT_TIME,
+            logger=log,
+        ),
+        name="literature-scheduler",
+    )
     log.info(
         "literature scheduler started (fetch at %s %s)",
         runtime_settings.get("literature_fetch_time"), settings.daily_timezone,

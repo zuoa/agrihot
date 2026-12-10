@@ -56,5 +56,6 @@ def register_taxonomy_hooks():
     @event.listens_for(Session, "after_commit")
     @event.listens_for(Session, "after_rollback")
     def clear_state(session):
-        session.info.pop("taxonomy_seeded", None)
+        if not session.in_nested_transaction():
+            session.info.pop("taxonomy_seeded", None)
         session.info.pop("taxonomy_suppressed", None)

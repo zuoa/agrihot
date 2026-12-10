@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only, noload
 
 from ..config import settings
 from ..models import Daily, Item
@@ -55,10 +56,18 @@ def business_tz() -> timezone | ZoneInfo:
         return timezone.utc
 
 
+def business_day(dt: datetime) -> date:
+    """Convert aware or naive-UTC timestamp to calendar date in business_tz()."""
+    aware_dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return aware_dt.astimezone(business_tz()).date()
+
+
 def day_bounds_utc(day: date) -> tuple[datetime, datetime]:
-    """`day`（业务时区日历日）对应的 UTC 区间 [start, end)。"""
-    start = datetime.combine(day, time.min, tzinfo=business_tz()).astimezone(timezone.utc)
-    return start, start + timedelta(days=1)
+    """`day`（业务时区日历日）对应的 UTC 区间 [start, end)，严格无重叠/无空隙（兼容夏令时）。"""
+    tz = business_tz()
+    start = datetime.combine(day, time.min, tzinfo=tz).astimezone(timezone.utc)
+    end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=tz).astimezone(timezone.utc)
+    return start, end
 
 
 async def _day_items(session: AsyncSession, day: date) -> list[Item]:
@@ -72,6 +81,7 @@ async def _day_items(session: AsyncSession, day: date) -> list[Item]:
     rows = (
         await session.execute(
             select(Item)
+            .options(load_only(Item.id, Item.title, Item.category, Item.summary), noload("*"))
             .where(Item.created_at >= start, Item.created_at < end)
             .order_by(Item.score.desc().nulls_last(), Item.id.desc())
             .limit(DAILY_ITEM_COUNT)

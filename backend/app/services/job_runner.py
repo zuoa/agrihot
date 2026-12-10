@@ -289,8 +289,9 @@ async def _rescore_unscored(_params: dict[str, Any]) -> dict[str, Any]:
                 if result is None:
                     failed += 1
                 else:
+                    from . import daily_service
                     scored += 1
-                    days.add(item.created_at.replace(hour=0, minute=0, second=0, microsecond=0))
+                    days.add(daily_service.business_day(item.created_at))
                     await session.commit()
         if i % 5 == 0 or i == total:
             await set_progress("rescore_unscored", done=i, total=total)

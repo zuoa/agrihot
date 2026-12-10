@@ -21,7 +21,8 @@ class EmbeddingUnavailable(Exception):
         self.retry_after = retry_after
 
 
-def _retry_after(response: httpx.Response) -> float:
+def parse_retry_after(response: httpx.Response, *, max_seconds: float | None = 86400) -> float:
+    """Parse numeric or HTTP-date Retry-After header; clamp non-finite/negative values."""
     value = response.headers.get("Retry-After", "")
     try:
         delay = float(value)
@@ -30,8 +31,14 @@ def _retry_after(response: httpx.Response) -> float:
             delay = parsedate_to_datetime(value).timestamp() - time.time()
         except (TypeError, ValueError, OverflowError):
             return 0
-    # Bound untrusted headers to one day, including invalid non-finite values.
-    return min(86400, max(0, delay)) if math.isfinite(delay) else 0
+    if not math.isfinite(delay):
+        return 0
+    delay = max(0, delay)
+    return min(max_seconds, delay) if max_seconds is not None else delay
+
+
+def _retry_after(response: httpx.Response) -> float:
+    return parse_retry_after(response, max_seconds=86400)
 
 
 def _provider_code(response: httpx.Response) -> str | None:
@@ -88,10 +95,17 @@ def cooldown_remaining() -> float:
     return _gate.remaining()
 
 
+_fp_cache: tuple[tuple[str, str, int], str] | None = None
+
+
 def fingerprint() -> str:
-    return hashlib.sha256(
-        f"{settings.embedding_base_url}|{settings.embedding_model}|{settings.embedding_dimensions}".encode()
-    ).hexdigest()
+    global _fp_cache
+    key = (settings.embedding_base_url, settings.embedding_model, settings.embedding_dimensions)
+    if _fp_cache is not None and _fp_cache[0] == key:
+        return _fp_cache[1]
+    digest = hashlib.sha256(f"{key[0]}|{key[1]}|{key[2]}".encode()).hexdigest()
+    _fp_cache = (key, digest)
+    return digest
 
 
 async def embed(texts: list[str]) -> list[list[float]]:

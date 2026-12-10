@@ -1,8 +1,15 @@
 """Async SQLAlchemy engine + session factory."""
 from sqlalchemy import inspect, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from .config import settings
+
+
+def dialect_insert(dialect_name: str, table):
+    """Return PostgreSQL or SQLite dialect-specific INSERT construct for upserts."""
+    return (pg_insert if dialect_name == "postgresql" else sqlite_insert)(table)
 
 _engine_kwargs = {"echo": False, "pool_pre_ping": True}
 if settings.database_url.startswith("postgresql"):

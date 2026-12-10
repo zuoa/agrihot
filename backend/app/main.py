@@ -175,13 +175,20 @@ def _public_cache_control(path: str) -> str | None:
 
 @app.middleware("http")
 async def private_cache_headers(request: Request, call_next):
+    from .services import read_cache
+
     started = time.monotonic()
+    gzip_token = read_cache._accepts_gzip.set(
+        "gzip" in request.headers.get("accept-encoding", "").lower()
+    )
     try:
         response = await call_next(request)
     except Exception:
         log.exception("HTTP request failed %s %s duration_ms=%.1f",
                       request.method, request.url.path, (time.monotonic() - started) * 1000)
         raise
+    finally:
+        read_cache._accepts_gzip.reset(gzip_token)
     duration_ms = (time.monotonic() - started) * 1000
     response.headers["Server-Timing"] = f"api;dur={duration_ms:.1f}"
     if duration_ms >= 1000:

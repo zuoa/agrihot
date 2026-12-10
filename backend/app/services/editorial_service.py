@@ -27,7 +27,8 @@ def fingerprint(item):
 
 @lru_cache(maxsize=1)
 def publisher_rules():
-    return yaml.safe_load((Path(__file__).resolve().parents[1] / "source_publishers.yaml").read_text())["publishers"]
+    rules = yaml.safe_load((Path(__file__).resolve().parents[1] / "source_publishers.yaml").read_text())["publishers"]
+    return sorted(rules, key=lambda r: max(map(len, r["domains"])), reverse=True)
 
 
 def publisher_identity(item):
@@ -38,7 +39,7 @@ def publisher_identity(item):
         return None
     if parsed.scheme not in {"http", "https"}:
         return None
-    for rule in sorted(publisher_rules(), key=lambda r: max(map(len, r["domains"])), reverse=True):
+    for rule in publisher_rules():
         if any(host == domain or host.endswith("." + domain) for domain in rule["domains"]):
             return {"name": rule["name"], "types": rule["types"]}
     return None

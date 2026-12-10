@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import bindparam, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer, noload
 
 from ..models import Item, PaperMeta, Tag, item_tags
 from ..schemas import IngestItemIn, IngestResultOut
@@ -124,19 +125,50 @@ def _normalize_category(cat: str | None) -> str:
     return "报道"
 
 
-async def _get_or_create_tags(session: AsyncSession, names: list[str]) -> list[Tag]:
+async def _get_or_create_tags(
+    session: AsyncSession,
+    names: list[str],
+    *,
+    tag_cache: dict[str, Tag] | None = None,
+) -> list[Tag]:
     from .taxonomy_catalog import canonical_name, tag_properties
 
-    tags: list[Tag] = []
-    for name in dict.fromkeys(canonical_name(n) for n in normalize_tags(names)):
-        tag = (await session.execute(select(Tag).where(Tag.name == name))).scalar_one_or_none()
-        if tag is None:
+    canonical_names = list(dict.fromkeys(canonical_name(n) for n in normalize_tags(names)))
+    if not canonical_names:
+        return []
+
+    found: dict[str, Tag] = {}
+    missing: list[str] = []
+    for name in canonical_names:
+        if tag_cache is not None and name in tag_cache:
+            found[name] = tag_cache[name]
+        else:
+            missing.append(name)
+
+    if missing:
+        existing = (
+            await session.execute(select(Tag).where(Tag.name.in_(missing)))
+        ).scalars().all()
+        for tag in existing:
+            found[tag.name] = tag
+            if tag_cache is not None:
+                tag_cache[tag.name] = tag
+
+    created = False
+    for name in missing:
+        if name not in found:
             kind, status = tag_properties(name)
             tag = Tag(name=name, kind=kind, status=status)
             session.add(tag)
-            await session.flush()
-        tags.append(tag)
-    return tags
+            found[name] = tag
+            created = True
+    if created:
+        await session.flush()
+        if tag_cache is not None:
+            for name in missing:
+                tag_cache[name] = found[name]
+
+    return [found[name] for name in canonical_names]
 
 
 async def retag_all_items(session: AsyncSession, *, dry_run: bool = False) -> dict:
@@ -292,26 +324,44 @@ def _resolved_doi(payload: IngestItemIn) -> str | None:
     )
 
 
+_DUP_LOAD_OPTIONS = (
+    defer(Item.score_detail),
+    noload(Item.tags),
+    noload(Item.pdf),
+    noload(Item.topic_links),
+    noload(Item.classification),
+    noload(Item.search_job),
+)
+
+
 async def _find_similar_title(
-    session: AsyncSession, title: str, simhash: int
+    session: AsyncSession,
+    title: str,
+    simhash: int,
+    *,
+    dedup_index: dedup.TitleDedupIndex | None = None,
 ) -> Item | None:
+    norm = dedup.normalize_title(title)
+    if not norm:
+        return None
+    if dedup_index is not None:
+        match_id = dedup_index.find_match_id(title, simhash)
+        return await session.get(Item, match_id, options=_DUP_LOAD_OPTIONS) if match_id is not None else None
+
     since = datetime.now(timezone.utc) - timedelta(days=SIMHASH_WINDOW_DAYS)
     rows = (
         await session.execute(
             select(Item.id, Item.title, Item.title_simhash).where(Item.created_at >= since)
         )
     ).all()
-    norm = dedup.normalize_title(title)
     for item_id, existing_title, stored in rows:
-        if dedup.hamming(simhash, dedup.from_signed64(stored)) <= dedup.SIMHASH_THRESHOLD:
-            return await session.get(Item, item_id)
-        # containment: "…指导意见" vs "…指导意见（全文）" — SimHash on short
-        # titles is brittle, so treat one normalized title containing the
-        # other (and long enough to be meaningful) as the same story
         existing_norm = dedup.normalize_title(existing_title)
-        shorter, longer = sorted((norm, existing_norm), key=len)
-        if len(shorter) >= 8 and shorter in longer:
-            return await session.get(Item, item_id)
+        if not existing_norm:
+            continue
+        if dedup.hamming(simhash, dedup.from_signed64(stored)) <= dedup.SIMHASH_THRESHOLD:
+            return await session.get(Item, item_id, options=_DUP_LOAD_OPTIONS)
+        if dedup.titles_contain_match(norm, existing_norm):
+            return await session.get(Item, item_id, options=_DUP_LOAD_OPTIONS)
     return None
 
 
@@ -323,7 +373,32 @@ async def _find_by_openalex_id(session: AsyncSession, openalex_id: str) -> Item 
     ).scalar_one_or_none()
     if meta is None:
         return None
-    return await session.get(Item, meta.item_id)
+    return await session.get(Item, meta.item_id, options=_DUP_LOAD_OPTIONS)
+
+
+async def _merge_duplicate(
+    session: AsyncSession,
+    existing: Item,
+    payload: IngestItemIn,
+    paper_draft: PaperDraft | None,
+    doi: str | None,
+    *,
+    dup_reason: str,
+    message_merged: str,
+    message_plain: str | None = None,
+) -> IngestResultOut:
+    merged = _merge_source(existing, payload)
+    if doi and not existing.doi:
+        existing.doi = doi
+    _apply_paper_meta(existing, paper_draft, doi)
+    await session.flush()
+    return IngestResultOut(
+        status="duplicate",
+        item_id=existing.id,
+        duplicate_of=existing.id,
+        dup_reason=dup_reason,
+        message=message_merged if (merged or message_plain is None) else message_plain,
+    )
 
 
 async def ingest_item(
@@ -331,6 +406,11 @@ async def ingest_item(
     payload: IngestItemIn,
     pushed_by: str = "",
     paper_draft: PaperDraft | None = None,
+    *,
+    dedup_index: dedup.TitleDedupIndex | None = None,
+    tag_cache: dict[str, Tag] | None = None,
+    url_hash_map: dict[str, int] | None = None,
+    doi_map: dict[str, int] | None = None,
 ) -> IngestResultOut:
     """Push one item through dedup; create or merge. Caller commits."""
     doi = _resolved_doi(payload)
@@ -338,71 +418,56 @@ async def ingest_item(
 
     # Level 0a: DOI
     if doi:
-        existing = (
-            await session.execute(select(Item).where(Item.doi == doi))
-        ).scalar_one_or_none()
+        if doi_map is not None:
+            existing_id = doi_map.get(doi)
+            existing = await session.get(Item, existing_id, options=_DUP_LOAD_OPTIONS) if existing_id is not None else None
+        else:
+            existing = (
+                await session.execute(select(Item).options(*_DUP_LOAD_OPTIONS).where(Item.doi == doi))
+            ).scalar_one_or_none()
         if existing is not None:
-            merged = _merge_source(existing, payload)
-            _apply_paper_meta(existing, paper_draft, doi)
-            await session.flush()
-            return IngestResultOut(
-                status="duplicate",
-                item_id=existing.id,
-                duplicate_of=existing.id,
+            return await _merge_duplicate(
+                session, existing, payload, paper_draft, doi,
                 dup_reason="exact_doi",
-                message="DOI 已存在，信源已合并" if merged else "DOI 已存在",
+                message_merged="DOI 已存在，信源已合并",
+                message_plain="DOI 已存在",
             )
 
     # Level 0b: OpenAlex work ID
     if paper_draft and paper_draft.openalex_id:
         existing = await _find_by_openalex_id(session, paper_draft.openalex_id)
         if existing is not None:
-            merged = _merge_source(existing, payload)
-            if doi and not existing.doi:
-                existing.doi = doi
-            _apply_paper_meta(existing, paper_draft, doi)
-            await session.flush()
-            return IngestResultOut(
-                status="duplicate",
-                item_id=existing.id,
-                duplicate_of=existing.id,
+            return await _merge_duplicate(
+                session, existing, payload, paper_draft, doi,
                 dup_reason="openalex_id",
-                message="OpenAlex 记录已存在，信源已合并" if merged else "OpenAlex 记录已存在",
+                message_merged="OpenAlex 记录已存在，信源已合并",
+                message_plain="OpenAlex 记录已存在",
             )
 
     # Level 1: exact URL
-    existing = (
-        await session.execute(select(Item).where(Item.url_hash == uhash))
-    ).scalar_one_or_none()
+    if url_hash_map is not None:
+        existing_id = url_hash_map.get(uhash)
+        existing = await session.get(Item, existing_id, options=_DUP_LOAD_OPTIONS) if existing_id is not None else None
+    else:
+        existing = (
+            await session.execute(select(Item).options(*_DUP_LOAD_OPTIONS).where(Item.url_hash == uhash))
+        ).scalar_one_or_none()
     if existing is not None:
-        merged = _merge_source(existing, payload)
-        if doi and not existing.doi:
-            existing.doi = doi
-        _apply_paper_meta(existing, paper_draft, doi)
-        await session.flush()
-        return IngestResultOut(
-            status="duplicate",
-            item_id=existing.id,
-            duplicate_of=existing.id,
+        return await _merge_duplicate(
+            session, existing, payload, paper_draft, doi,
             dup_reason="exact_url",
-            message="URL 已存在，信源已合并" if merged else "URL 已存在",
+            message_merged="URL 已存在，信源已合并",
+            message_plain="URL 已存在",
         )
 
     # Level 2: similar title
     shash = dedup.title_simhash(payload.title)
-    similar = await _find_similar_title(session, payload.title, shash)
+    similar = await _find_similar_title(session, payload.title, shash, dedup_index=dedup_index)
     if similar is not None:
-        _merge_source(similar, payload)
-        if doi and not similar.doi:
-            similar.doi = doi
-        _apply_paper_meta(similar, paper_draft, doi)
-        await session.flush()
-        return IngestResultOut(
-            status="duplicate",
-            item_id=similar.id,
-            duplicate_of=similar.id,
+        return await _merge_duplicate(
+            session, similar, payload, paper_draft, doi,
             dup_reason="similar_title",
-            message=f"与已有条目「{similar.title[:30]}…」标题相似，信源已合并",
+            message_merged=f"与已有条目「{similar.title[:30]}…」标题相似，信源已合并",
         )
 
     # New item
@@ -423,7 +488,7 @@ async def ingest_item(
         sources=[{"name": payload.source_name.strip(), "url": payload.source_url or payload.url}],
         paper=None,
     )
-    item.tags = await _get_or_create_tags(session, payload.tags)
+    item.tags = await _get_or_create_tags(session, payload.tags, tag_cache=tag_cache)
     _apply_paper_meta(item, paper_draft, doi)
     session.add(item)
     await session.flush()
@@ -433,12 +498,72 @@ async def ingest_item(
 async def ingest_batch(
     session: AsyncSession, items: list[IngestItemIn], pushed_by: str = ""
 ) -> list[IngestResultOut]:
+    if not items:
+        return []
+    # Build the 30-day title dedup index and preload known url_hashes, DOIs, and tags
+    # once per batch instead of scanning per item.
+    since = datetime.now(timezone.utc) - timedelta(days=SIMHASH_WINDOW_DAYS)
+    rows = (
+        await session.execute(
+            select(Item.id, Item.title, Item.title_simhash).where(Item.created_at >= since)
+        )
+    ).all()
+    dedup_index = dedup.TitleDedupIndex(rows)
+
+    batch_url_hashes = list({dedup.url_hash(p.url) for p in items})
+    url_hash_map: dict[str, int] = dict(
+        (await session.execute(
+            select(Item.url_hash, Item.id).where(Item.url_hash.in_(batch_url_hashes))
+        )).all()
+    )
+    batch_dois = list({d for p in items if (d := _resolved_doi(p))})
+    doi_map: dict[str, int] = (
+        dict(
+            (await session.execute(
+                select(Item.doi, Item.id).where(Item.doi.in_(batch_dois))
+            )).all()
+        )
+        if batch_dois
+        else {}
+    )
+
+    from .taxonomy_catalog import canonical_name
+    all_tag_names = list(dict.fromkeys(
+        canonical_name(n)
+        for payload in items
+        for n in normalize_tags(payload.tags)
+    ))
+    tag_cache: dict[str, Tag] = {}
+    if all_tag_names:
+        existing_tags = (
+            await session.execute(select(Tag).where(Tag.name.in_(all_tag_names)))
+        ).scalars().all()
+        tag_cache = {t.name: t for t in existing_tags}
+
     results: list[IngestResultOut] = []
     for payload in items:
         try:
             async with session.begin_nested():  # savepoint per item
-                results.append(await ingest_item(session, payload, pushed_by))
+                res = await ingest_item(
+                    session,
+                    payload,
+                    pushed_by,
+                    dedup_index=dedup_index,
+                    tag_cache=tag_cache,
+                    url_hash_map=url_hash_map,
+                    doi_map=doi_map,
+                )
+            if res.status == "created" and res.item_id is not None:
+                dedup_index.add(res.item_id, payload.title.strip(), dedup.title_simhash(payload.title))
+                url_hash_map[dedup.url_hash(payload.url)] = res.item_id
+                if (doi := _resolved_doi(payload)):
+                    doi_map[doi] = res.item_id
+            elif res.status == "duplicate" and res.item_id is not None:
+                if (doi := _resolved_doi(payload)) and doi not in doi_map:
+                    doi_map[doi] = res.item_id
+            results.append(res)
         except Exception as exc:  # keep batch going
+            tag_cache = {k: v for k, v in tag_cache.items() if v.id is not None}
             results.append(
                 IngestResultOut(status="invalid", message=f"入库失败: {exc.__class__.__name__}")
             )

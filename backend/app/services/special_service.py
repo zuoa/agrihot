@@ -4,19 +4,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import math
 import re
 import time
 from asyncio import sleep
 from collections import defaultdict
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 
 import httpx
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select
-from sqlalchemy.orm import load_only, noload
+from sqlalchemy.orm import defer, load_only, noload
 
 from ..config import settings
 from ..database import SessionLocal
@@ -48,32 +46,84 @@ def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def primary_doi(item: Item):
-    mentioned = set(re.findall(r"10\.\d{4,9}/[^\s<>\"）)]+", f"{item.title}\n{item.summary}", re.I)) if item.category != "论文" else set()
-    return item.doi or (next(iter(mentioned)).casefold().rstrip(".,。") if len(mentioned) == 1 else None)
+_DOI_MENTION_RE = re.compile(r"10\.\d{4,9}/[^\s<>\"）)]+", re.I)
+_SPACE_RE = re.compile(r"\s+")
+
+
+def primary_doi(item: Item) -> str | None:
+    return _extract_primary_doi(item.doi, item.category, item.title, item.summary)
+
+
+def _extract_primary_doi(doi: str | None, category: str, title: str, summary: str) -> str | None:
+    # A paper citing another paper is independent evidence; only a report's single
+    # primary DOI reference can link it to the original work deterministically.
+    if doi:
+        return doi
+    if category == "论文":
+        return None
+    mentioned = set(_DOI_MENTION_RE.findall(f"{title}\n{summary}"))
+    return next(iter(mentioned)).casefold().rstrip(".,。") if len(mentioned) == 1 else None
 
 
 def item_basis(item: Item) -> str:
-    title = compact_space(item.title)
-    if compact_space(item.content or "") not in {"", title}:
+    return _compute_basis(item.title, item.summary, item.summary_zh, item.content)
+
+
+def _compute_basis(title: str, summary: str | None, summary_zh: str | None, content: str | None) -> str:
+    title_c = compact_space(title)
+    if compact_space(content or "") not in {"", title_c}:
         return "fulltext"
-    if any(compact_space(text or "") not in {"", title} for text in (item.summary, item.summary_zh)):
+    if any(compact_space(text or "") not in {"", title_c} for text in (summary, summary_zh)):
         return "abstract"
     return "title"
 
 
-def item_source(item: Item) -> dict:
+def _build_source_record(
+    *,
+    item_id: int,
+    title: str,
+    summary: str,
+    summary_zh: str | None,
+    content_prefix: str,
+    basis: str,
+    url: str,
+    source_name: str,
+    doi: str | None,
+    published_at,
+    category: str,
+) -> dict:
     # Only source facts participate: reading/scoring/indexing must not invalidate a version.
-    text = f"{item.title}\n{item.summary}\n{item.summary_zh or ''}\n{item.content or ''}"[:16000]
-    data = {"id": f"i{item.id}", "item_id": item.id, "kind": "internal", "title": item.title,
-            "url": item.url, "publisher": item.source_name, "doi": item.doi,
-            "basis": item_basis(item), "text": text,
-            "published_at": aware(item.published_at).isoformat() if item.published_at else None}
-    # A paper citing another paper is independent evidence; only a report's single
-    # primary DOI reference can link it to the original work deterministically.
-    data["primary_doi"] = primary_doi(item)
+    data = {
+        "id": f"i{item_id}",
+        "item_id": item_id,
+        "kind": "internal",
+        "title": title,
+        "url": url,
+        "publisher": source_name,
+        "doi": doi,
+        "basis": basis,
+        "text": f"{title}\n{summary}\n{summary_zh or ''}\n{content_prefix}"[:16000],
+        "published_at": aware(published_at).isoformat() if published_at else None,
+        "primary_doi": _extract_primary_doi(doi, category, title, summary),
+    }
     data["hash"] = digest(data)
     return data
+
+
+def item_source(item: Item) -> dict:
+    return _build_source_record(
+        item_id=item.id,
+        title=item.title,
+        summary=item.summary,
+        summary_zh=item.summary_zh,
+        content_prefix=(item.content or "")[:16000],
+        basis=item_basis(item),
+        url=item.url,
+        source_name=item.source_name,
+        doi=item.doi,
+        published_at=item.published_at,
+        category=item.category,
+    )
 
 
 def all_blocks(document: dict):
@@ -89,7 +139,7 @@ def all_blocks(document: dict):
 
 
 def compact_space(text: str) -> str:
-    return re.sub(r"\s+", "", text).casefold()
+    return _SPACE_RE.sub("", text).casefold()
 
 
 class EvidenceValidationError(ValueError):
@@ -118,15 +168,7 @@ class ModelRequestError(ValueError):
 
 
 def _model_retry_after(response: httpx.Response) -> float:
-    value = response.headers.get("Retry-After", "")
-    try:
-        delay = float(value)
-    except ValueError:
-        try:
-            delay = parsedate_to_datetime(value).timestamp() - time.time()
-        except (TypeError, ValueError, OverflowError):
-            return 0
-    return max(0, delay) if math.isfinite(delay) else 0
+    return embedding_service.parse_retry_after(response, max_seconds=None)
 
 
 def _model_request_failure(exc: Exception) -> tuple[str, bool]:
@@ -598,45 +640,27 @@ async def _load_item_hashes(session, item_ids: set[int]) -> dict[int, str]:
 
     hashes: dict[int, str] = {}
     for row in rows:
-        title = row.title
-        summary = row.summary
-        summary_zh = row.summary_zh
         content_prefix = row.content_prefix or ""
-        title_compact = compact_space(title)
         if row.id in full_contents:
-            has_fulltext = compact_space(full_contents[row.id] or "") not in {"", title_compact}
+            basis = _compute_basis(row.title, row.summary, row.summary_zh, full_contents[row.id])
         elif (row.content_len or 0) > 16000:
-            has_fulltext = True
-        else:
-            has_fulltext = compact_space(content_prefix) not in {"", title_compact}
-
-        if has_fulltext:
             basis = "fulltext"
-        elif any(compact_space(text or "") not in {"", title_compact} for text in (summary, summary_zh)):
-            basis = "abstract"
         else:
-            basis = "title"
-
-        mentioned = (
-            set(re.findall(r"10\.\d{4,9}/[^\s<>\"）)]+", f"{title}\n{summary}", re.I))
-            if row.category != "论文" else set()
+            basis = _compute_basis(row.title, row.summary, row.summary_zh, content_prefix)
+        record = _build_source_record(
+            item_id=row.id,
+            title=row.title,
+            summary=row.summary,
+            summary_zh=row.summary_zh,
+            content_prefix=content_prefix,
+            basis=basis,
+            url=row.url,
+            source_name=row.source_name,
+            doi=row.doi,
+            published_at=row.published_at,
+            category=row.category,
         )
-        p_doi = row.doi or (next(iter(mentioned)).casefold().rstrip(".,。") if len(mentioned) == 1 else None)
-        text = f"{title}\n{summary}\n{summary_zh or ''}\n{content_prefix}"[:16000]
-        data = {
-            "id": f"i{row.id}",
-            "item_id": row.id,
-            "kind": "internal",
-            "title": title,
-            "url": row.url,
-            "publisher": row.source_name,
-            "doi": row.doi,
-            "basis": basis,
-            "text": text,
-            "published_at": aware(row.published_at).isoformat() if row.published_at else None,
-            "primary_doi": p_doi,
-        }
-        hashes[row.id] = digest(data)
+        hashes[row.id] = record["hash"]
     return hashes
 
 
@@ -789,7 +813,14 @@ async def load_candidates(factory):
     now = utcnow()
     async with factory() as session:
         # Include articles without dates as possible background, never as fresh evidence.
-        rows = list((await session.scalars(select(Item).where(
+        rows = list((await session.scalars(select(Item).options(
+            defer(Item.score_detail),
+            defer(Item.editorial_meta),
+            noload(Item.paper),
+            noload(Item.pdf),
+            noload(Item.classification),
+            noload(Item.search_job),
+        ).where(
             func.coalesce(Item.published_at, Item.created_at) >= now - timedelta(days=60),
             func.coalesce(Item.published_at, Item.created_at) <= now,
         ).order_by(Item.created_at.desc()).limit(1200))).all())
@@ -823,43 +854,59 @@ async def load_candidates(factory):
     return articles, prior
 
 
+def _merge_evidence_groups(sources: list[dict]) -> None:
+    """Deterministically union sources sharing an evidence_group or primary_doi (O(N alpha(N)))."""
+    n = len(sources)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    by_group: dict[str, int] = {}
+    by_doi: dict[str, int] = {}
+    for i, source in enumerate(sources):
+        grp = source["evidence_group"]
+        if grp in by_group:
+            union(i, by_group[grp])
+        else:
+            by_group[grp] = i
+        p_doi = source.get("primary_doi")
+        if p_doi:
+            norm_doi = p_doi.casefold().rstrip(".,。")
+            if norm_doi in by_doi:
+                union(i, by_doi[norm_doi])
+            else:
+                by_doi[norm_doi] = i
+
+    components: dict[int, list[dict]] = defaultdict(list)
+    for i, source in enumerate(sources):
+        components[find(i)].append(source)
+    # Stable group keys survive model renaming across daily runs.
+    for comp in components.values():
+        key = f"g{min(s['item_id'] for s in comp)}"
+        for source in comp:
+            source["evidence_group"] = key
+
+
 async def prepare_sources(candidate, factory):
-    ids = {link.item_id for link in candidate.items}
+    link_by_id = {link.item_id: link for link in candidate.items}
     async with factory() as session:
-        items = list((await session.scalars(select(Item).options(noload("*")).where(Item.id.in_(ids)))).all())
+        items = list((await session.scalars(select(Item).options(noload("*")).where(Item.id.in_(link_by_id)))).all())
     sources = []
     for item in items:
-        link = next(link for link in candidate.items if link.item_id == item.id)
+        link = link_by_id[item.id]
         source = item_source(item)
         source.update(role=link.role, reason=link.reason, evidence_group=link.evidence_group)
         sources.append(source)
-    # Deterministically union sources mentioning the same DOI, even if the model missed it.
-    for source in sources:
-        dois = {source["primary_doi"]} if source.get("primary_doi") else set()
-        source["dois"] = {doi.casefold().rstrip(".,。") for doi in dois}
-    for index, source in enumerate(sources):
-        component = {index}
-        changed = True
-        while changed:
-            changed = False
-            for j, other in enumerate(sources):
-                if j not in component and any(other["evidence_group"] == sources[k]["evidence_group"] or
-                                              other["dois"] & sources[k]["dois"] for k in component):
-                    component.add(j)
-                    changed = True
-        group = min(sources[k]["evidence_group"] for k in component)
-        for k in component:
-            sources[k]["evidence_group"] = group
-    for source in sources:
-        source.pop("dois")
-    # Stable group keys survive model renaming across daily runs.
-    groups = defaultdict(list)
-    for source in sources:
-        groups[source["evidence_group"]].append(source)
-    for group in groups.values():
-        key = f"g{min(s['item_id'] for s in group)}"
-        for source in group:
-            source["evidence_group"] = key
+    _merge_evidence_groups(sources)
     # Keep composition and independent review inside a bounded model context.
     per_source_chars = min(12000, 40000 // max(1, len(sources)))
     for source in sources:

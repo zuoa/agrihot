@@ -3,10 +3,11 @@ from collections import defaultdict
 from datetime import date
 
 from sqlalchemy import and_, case, exists, func, literal_column, or_, select
+from sqlalchemy.orm import defer, selectinload
 
 from ..agent_schemas import ContentFilters, ItemListIn, SearchIn
 from ..config import settings
-from ..models import Daily, Item, PaperMeta, SearchChunk, SearchJob, Tag
+from ..models import Daily, Item, ItemClassification, PaperMeta, SearchChunk, SearchJob, Tag
 from ..security import problem
 from . import embedding_service
 from .search_index_service import tokens
@@ -34,17 +35,35 @@ def filters(params: ContentFilters):
     return terms
 
 
-def item_out(item: Item, full: bool = False):
-    from ..api.v1.public import _to_item_out
+_SUMMARY_LOAD_OPTIONS = (
+    defer(Item.content, raiseload=True),
+    defer(Item.score_detail, raiseload=True),
+    defer(Item.editorial_meta, raiseload=True),
+    selectinload(Item.classification).load_only(
+        ItemClassification.status, ItemClassification.locked,
+    ),
+)
 
-    data = _to_item_out(item).model_dump(mode="json")
+_HAS_FULLTEXT_EXPR = (func.length(func.trim(func.coalesce(Item.content, ""))) > 0).label("has_fulltext")
+
+
+def item_out(item: Item, full: bool = False, *, has_fulltext: bool | None = None):
+    from ..api.v1.public import _to_item_out
+    from .taxonomy_catalog import tag_properties
+
+    data = _to_item_out(item, compact=not full).model_dump(mode="json")
+    if not full:
+        data["classification"] = (
+            {"status": item.classification.status, "locked": item.classification.locked}
+            if item.classification
+            else {}
+        )
+        data["tag_meta"] = [{"name": name, "kind": tag_properties(name)[0]} for name in data["tags"]]
+    has_ft = bool(item.content and item.content.strip()) if has_fulltext is None else bool(has_fulltext)
     data["site_url"] = abs_url(f"/items/{item.id}")
     data["original_url"] = item.url
-    data["has_fulltext"] = bool(item.content and item.content.strip())
-    data["content_status"] = "available" if data["has_fulltext"] else "missing"
-    if not full:
-        data.pop("content", None)
-        data.pop("score_detail", None)
+    data["has_fulltext"] = has_ft
+    data["content_status"] = "available" if has_ft else "missing"
     return data
 
 
@@ -53,13 +72,26 @@ async def list_items(session, params: ItemListIn):
     if params.mode == "selected":
         conditions.append(Item.is_selected.is_(True))
     if params.before_id:
-        cursor = await session.get(Item, params.before_id)
+        cursor = (
+            await session.execute(
+                select(Item.created_at, Item.id).where(Item.id == params.before_id)
+            )
+        ).one_or_none()
         if cursor is None:
             raise problem(422, "Unprocessable Entity", "分页游标已失效，请重新查询")
-        conditions.append(or_(Item.created_at < cursor.created_at, and_(Item.created_at == cursor.created_at, Item.id < cursor.id)))
-    rows = (await session.execute(select(Item).where(*conditions).order_by(Item.created_at.desc(), Item.id.desc()).limit(params.limit + 1))).scalars().all()
-    return {"items": [item_out(item) for item in rows[:params.limit]],
-            "next_before_id": rows[params.limit - 1].id if len(rows) > params.limit else None,
+        cursor_created_at, cursor_id = cursor
+        conditions.append(or_(Item.created_at < cursor_created_at, and_(Item.created_at == cursor_created_at, Item.id < cursor_id)))
+    rows = (
+        await session.execute(
+            select(Item, _HAS_FULLTEXT_EXPR)
+            .options(*_SUMMARY_LOAD_OPTIONS)
+            .where(*conditions)
+            .order_by(Item.created_at.desc(), Item.id.desc())
+            .limit(params.limit + 1)
+        )
+    ).all()
+    return {"items": [item_out(item, has_fulltext=has_ft) for item, has_ft in rows[:params.limit]],
+            "next_before_id": rows[params.limit - 1][0].id if len(rows) > params.limit else None,
             "time_basis": "created_at", "since": params.since, "until": params.until}
 
 
@@ -88,11 +120,15 @@ async def get_daily(session, day: date | None = None):
     if daily is None:
         raise problem(404, "Not Found", "暂无该日期的日报")
     ids = daily.item_ids or []
-    items = (await session.execute(select(Item).where(Item.id.in_(ids)))).scalars().all() if ids else []
-    by_id = {item.id: item for item in items}
+    rows = (
+        await session.execute(
+            select(Item, _HAS_FULLTEXT_EXPR).options(*_SUMMARY_LOAD_OPTIONS).where(Item.id.in_(ids))
+        )
+    ).all() if ids else []
+    by_id = {item.id: (item, has_ft) for item, has_ft in rows}
     return {"date": daily.date, "title": daily.title, "highlights": daily.highlights,
             "content": daily.content, "site_url": abs_url(f"/dailies/{daily.date.isoformat()}"),
-            "items": [item_out(by_id[i]) for i in ids if i in by_id]}
+            "items": [item_out(by_id[i][0], has_fulltext=by_id[i][1]) for i in ids if i in by_id]}
 
 
 async def lexical_candidates(session, params: SearchIn, conditions, fp: str):
@@ -187,9 +223,13 @@ async def search(session, params: SearchIn):
             reasons.append(str(exc))
     ranked = fuse(lexical, semantic, params.limit)
     ids = [i for i, _, _ in ranked]
-    rows = (await session.execute(select(Item).where(Item.id.in_(ids)))).scalars().all() if ids else []
-    by_id = {item.id: item for item in rows}
+    rows = (
+        await session.execute(
+            select(Item, _HAS_FULLTEXT_EXPR).options(*_SUMMARY_LOAD_OPTIONS).where(Item.id.in_(ids))
+        )
+    ).all() if ids else []
+    by_id = {item.id: (item, has_ft) for item, has_ft in rows}
     return {"query": params.q, "mode": "hybrid" if semantic else "keyword",
             "degraded": bool(reasons), "degradation_reasons": reasons,
             "time_basis": "created_at", "since": params.since, "until": params.until,
-            "items": [{**item_out(by_id[i]), "relevance": round(score, 6), "snippet": text[:800]} for i, score, text in ranked if i in by_id]}
+            "items": [{**item_out(by_id[i][0], has_fulltext=by_id[i][1]), "relevance": round(score, 6), "snippet": text[:800]} for i, score, text in ranked if i in by_id]}

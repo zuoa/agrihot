@@ -28,8 +28,9 @@ from contextvars import ContextVar
 from datetime import date, timedelta
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only, noload
 
 from ..config import settings
 from ..database import SessionLocal
@@ -232,27 +233,44 @@ async def score_item(session: AsyncSession, item: Item) -> int | None:
 
 
 async def refresh_day_selection(session: AsyncSession, created_at) -> None:
-    """Recompute 精选 for one ingest day: top DAILY_TOP_N items meeting the threshold.
+    """Recompute 精选 for one ingest day (in business_tz): top DAILY_TOP_N items meeting the threshold.
 
     Admin edits made after a scoring event are kept until the next event re-ranks
     the day; unscored items (score IS NULL) never enter the ranking.
     """
-    start = created_at.replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=1)
-    items = (
+    from datetime import datetime as _dt
+    from . import daily_service
+
+    day = daily_service.business_day(created_at) if isinstance(created_at, _dt) else created_at
+    start, end = daily_service.day_bounds_utc(day)
+    # Read only the three ranking columns and issue targeted UPDATEs so fulltext
+    # and eager relationships are never pulled into memory.
+    rows = (
         await session.execute(
-            select(Item).where(
+            select(Item.id, Item.score, Item.is_selected)
+            .where(
                 Item.created_at >= start,
                 Item.created_at < end,
                 Item.score.is_not(None),
             )
+            .order_by(Item.score.desc(), Item.id.asc())
         )
-    ).scalars().all()
-    ranked = sorted(items, key=lambda i: (-i.score, i.id))
-    for rank, it in enumerate(ranked):
-        it.is_selected = (
-            rank < runtime_settings.get("daily_top_n")
-            and it.score >= runtime_settings.get("selection_threshold")
+    ).all()
+    top_n = runtime_settings.get("daily_top_n")
+    threshold = runtime_settings.get("selection_threshold")
+    to_select: list[int] = []
+    to_unselect: list[int] = []
+    for rank, (item_id, score, is_selected) in enumerate(rows):
+        desired = rank < top_n and score >= threshold
+        if desired != bool(is_selected):
+            (to_select if desired else to_unselect).append(item_id)
+    if to_select:
+        await session.execute(
+            update(Item).where(Item.id.in_(to_select)).values(is_selected=True)
+        )
+    if to_unselect:
+        await session.execute(
+            update(Item).where(Item.id.in_(to_unselect)).values(is_selected=False)
         )
 
 

@@ -1,8 +1,56 @@
-"""Five-field cron parsing shared by settings, previews and the worker."""
-from datetime import datetime, timezone
+"""Five-field cron parsing and daily HH:MM scheduling shared by settings, previews and workers."""
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from croniter import CroniterBadCronError, CroniterBadDateError, croniter
+
+log = logging.getLogger(__name__)
+
+
+def parse_scheduled_hhmm(setting_key: str, default: tuple[int, int]) -> tuple[int, int]:
+    """Read an HH:MM runtime setting with warning-logged fallback."""
+    from . import runtime_settings
+
+    value = str(runtime_settings.get(setting_key))
+    parsed = runtime_settings.parse_hhmm(value, default)
+    if parsed == default and runtime_settings.parse_hhmm(value, (99, 99)) == (99, 99):
+        log.warning("invalid %s %r, falling back to %02d:%02d", setting_key, value, *default)
+    return parsed
+
+
+def seconds_until_hhmm(now: datetime, hour: int, minute: int) -> float:
+    """Seconds from aware `now` to the next wall-clock occurrence of hour:minute."""
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return (target - now).total_seconds()
+
+
+async def run_daily_job_loop(
+    *,
+    job_name: str,
+    enabled_key: str,
+    time_key: str,
+    default_time: tuple[int, int],
+    logger: logging.Logger,
+) -> None:
+    """Shared daily HH:MM loop used by daily_scheduler and literature_scheduler."""
+    from . import daily_service, job_runner, runtime_settings
+
+    while True:
+        hour, minute = parse_scheduled_hhmm(time_key, default_time)
+        delay = seconds_until_hhmm(datetime.now(daily_service.business_tz()), hour, minute)
+        await asyncio.sleep(min(delay, 60))
+        if delay > 60 or not runtime_settings.get(enabled_key):
+            continue
+        try:
+            await job_runner.run(job_name)
+        except job_runner.JobBusy:
+            logger.info("%s already running, skip this tick", job_name)
+        except Exception:
+            logger.exception("%s tick failed", job_name)
 
 def validate_cron(value: str) -> str:
     expression = " ".join(value.split())

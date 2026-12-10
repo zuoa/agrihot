@@ -6,47 +6,42 @@ import json
 from collections import defaultdict
 
 from sqlalchemy import func, inspect, or_, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm.attributes import set_committed_value
 
+from ..database import dialect_insert
 from ..models import (ClassificationChange, Item, ItemClassification, ItemTopic,
                       Tag, TagAlias, Topic, item_tags, utcnow)
-from .taxonomy_catalog import canonical_name, catalog, equivalent_names, tag_properties, text_matches
+from .taxonomy_catalog import (canonical_name, catalog, catalog_index,
+                               equivalent_names, tag_properties, text_matches)
 
 INPUT_FIELDS = {"title", "summary", "summary_zh", "content", "tags"}
 NODE_FIELDS = ("code", "slug", "name", "description", "parent_code", "sort_order")
 
 
 def definitions() -> dict[str, dict]:
-    return {n["code"]: n for n in catalog()["topics"]}
+    return catalog_index().definitions
 
 
 def topic_ref(code: str) -> dict:
-    nodes = definitions()
-    n = nodes[code]
-    parent = nodes.get(n.get("parent_code"))
-    path = f"/topic/{parent['slug']}/{n['slug']}" if parent else f"/topic/{n['slug']}"
-    return {"code": code, "slug": n["slug"], "name": n["name"], "path": path,
-            "parent_code": n.get("parent_code")}
+    return catalog_index().topic_refs[code].copy()
 
 
 def topic_codes(value: str) -> list[str]:
-    nodes = definitions()
-    node = next((n for n in nodes.values() if value in (n["code"], n["slug"])), None)
-    if not node:
+    codes = catalog_index().topic_codes_map.get(value)
+    if codes is None:
         raise ValueError("主题不存在")
-    return [node["code"], *(n["code"] for n in nodes.values() if n.get("parent_code") == node["code"])]
+    return list(codes)
 
 
 def filter_conditions(topic: str | None = None, technologies: list[str] | None = None):
+    idx = catalog_index()
     conditions = []
     if topic:
         conditions.append(Item.topic_links.any(ItemTopic.topic_code.in_(topic_codes(topic))))
     if technologies:
         names = []
         for name in technologies:
-            if canonical_name(name) not in catalog()["technologies"]:
+            if canonical_name(name) not in idx.technologies:
                 raise ValueError(f"未知技术筛选：{name}")
             names.extend(equivalent_names(name))
         conditions.append(Item.tags.any(Tag.name.in_(names)))
@@ -71,48 +66,83 @@ def input_hash(item) -> str:
 
 def classify(item) -> dict:
     """Tags propose; title/abstract evidence determines whether a candidate is usable."""
+    idx = catalog_index()
     title = item.title or ""
-    abstract = "\n".join(filter(None, [item.summary_zh, item.summary]))
-    text = title + "\n" + abstract
-    tags = {canonical_name(t.name) for t in item.tags}
-    nodes = definitions()
+    if item.summary_zh and item.summary:
+        abstract = f"{item.summary_zh}\n{item.summary}"
+    else:
+        abstract = item.summary_zh or item.summary or ""
+    tags = {idx.aliases.get(t.name, t.name) for t in item.tags}
+
+    title_matched = idx.matcher.match_all(title)
+    body_matched = idx.matcher.match_all(abstract)
+
+    candidate_codes: set[str] = set()
+    t2t = idx.text_term_to_topics
+    for term in title_matched:
+        codes = t2t.get(term)
+        if codes:
+            candidate_codes.update(codes)
+    for term in body_matched:
+        codes = t2t.get(term)
+        if codes:
+            candidate_codes.update(codes)
+    g2t = idx.tag_term_to_topics
+    for tg in tags:
+        codes = g2t.get(tg)
+        if codes:
+            candidate_codes.update(codes)
+
+    text_folded: str | None = None
     candidates = []
-    for code, node in nodes.items():
-        required = node.get("requires_any", [])
-        # Permit stems only in explicitly editorial context conditions.
-        if required and not any(t.casefold() in text.casefold() for t in required):
-            continue
-        title_hits = [t for t in node.get("text_terms", []) if text_matches(t, title)]
-        body_hits = [t for t in node.get("text_terms", []) if text_matches(t, abstract)]
-        tag_hits = sorted(tags.intersection(node.get("terms", [])))
+    entries = idx.entries
+    for code in candidate_codes:
+        entry = entries[code]
+        if entry.requires_any_cf:
+            if text_folded is None:
+                text_folded = f"{title}\n{abstract}".casefold()
+            if not any(req in text_folded for req in entry.requires_any_cf):
+                continue
+        title_hits = (
+            [t for t in entry.text_terms if t in title_matched]
+            if title_matched and not entry.text_terms_set.isdisjoint(title_matched)
+            else []
+        )
+        body_hits = (
+            [t for t in entry.text_terms if t in body_matched]
+            if body_matched and not entry.text_terms_set.isdisjoint(body_matched)
+            else []
+        )
+        tag_hits = (
+            sorted(tags.intersection(entry.terms_set))
+            if tags and not entry.terms_set.isdisjoint(tags)
+            else []
+        )
         if not title_hits and not body_hits and not tag_hits:
             continue
         score = min(len(title_hits), 3) * 8 + min(len(body_hits), 3) * 3 + min(len(tag_hits), 3)
-        # A narrow label alone cannot establish the article's subject.
         supported = bool(title_hits or body_hits)
         candidates.append({"code": code, "score": score, "supported": supported,
                            "title": title_hits, "abstract": body_hits, "tags": tag_hits})
     candidates.sort(key=lambda c: (-c["score"], c["code"]))
     supported = [c for c in candidates if c["supported"] and c["score"] >= 3]
-    agriculture_terms = ["农业", "农田", "农村", "农户", "农产品", "作物", "粮食", "农科", "园艺", "畜牧", "水产", "种业",
-                         "农技", "农机", "施肥", "植保", "饲料", "饲草", "种质资源", "农业保险", "耕地", "种养循环",
-                         "agriculture", "agricultural", "farming", "farmland", "crop", "smallholder", "rural", "livestock", "aquaculture",
-                         "plant phenotyping", "plant breeding", "germplasm", "fertilizer", "agricultural extension"]
     objects = [c for c in supported if c["code"][0] in "ABCD" and len(c["code"]) > 1]
-    agricultural = bool(objects or any(text_matches(t, text) for t in agriculture_terms))
+    agricultural = bool(
+        objects
+        or not idx.agriculture_terms.isdisjoint(title_matched)
+        or not idx.agriculture_terms.isdisjoint(body_matched)
+    )
     evidence = {"candidates": candidates[:12], "agricultural_evidence": agricultural}
     if not agricultural:
         return {"primary": None, "secondary": [], "status": "needs_review", "evidence": evidence | {"reason": "农业相关性需要复核"}}
     if not supported:
         return {"primary": None, "secondary": [], "status": "unclassified", "evidence": evidence | {"reason": "缺少足够的主题证据"}}
     specific = [c for c in supported if len(c["code"]) > 1]
-    # Explicit production/technical subject beats a generic overview label.
     pool = [c for c in specific if c["code"] not in {"I1", "I7", "J1", "J2"}] or specific or supported
     object_title = [c for c in pool if c["code"][0] in "ABCD" and c["title"]]
     ranked = object_title or pool
     ranked.sort(key=lambda c: (-c["score"], c["code"]))
     primary = ranked[0]
-    # Equal evidence for two industries/objects needs a human decision.
     tied = len(ranked) > 1 and ranked[0]["score"] == ranked[1]["score"]
     if tied and ranked[0]["code"][0] == ranked[1]["code"][0]:
         return {"primary": primary["code"][0], "secondary": [], "status": "partial",
@@ -132,9 +162,13 @@ def classify(item) -> dict:
 
 
 def _upsert_nodes(connection):
-    insert = pg_insert if connection.dialect.name == "postgresql" else sqlite_insert
-    values = [{k: n.get(k) for k in NODE_FIELDS} | {"is_active": True} for n in catalog()["topics"]]
-    connection.execute(insert(Topic).values(values).on_conflict_do_nothing(index_elements=[Topic.code]))
+    topics = catalog()["topics"]
+    existing_count = connection.execute(select(func.count(Topic.code))).scalar() or 0
+    if existing_count >= len(topics):
+        return
+    stmt = dialect_insert(connection.dialect.name, Topic).on_conflict_do_nothing(index_elements=[Topic.code])
+    values = [{k: n.get(k) for k in NODE_FIELDS} | {"is_active": True} for n in topics]
+    connection.execute(stmt, values)
 
 
 async def sync_catalog(session):

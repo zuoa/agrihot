@@ -1,8 +1,8 @@
 """ORM change hooks shared by the web app and maintenance scripts."""
 from sqlalchemy import delete, event, inspect
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
+
+from ..database import dialect_insert
 
 _CONTENT_FIELDS = {"title", "summary", "summary_zh", "content", "tags", "search_phrases"}
 
@@ -32,13 +32,20 @@ def register_queue_hooks():
         if not ids:
             return
         connection = session.connection()
-        insert = pg_insert if connection.dialect.name == "postgresql" else sqlite_insert
-        for item_id in ids:
-            stmt = insert(SearchJob).values(item_id=item_id, status="pending", revision=1, updated_at=utcnow())
-            connection.execute(stmt.on_conflict_do_update(index_elements=[SearchJob.item_id], set_={
-                "status": "pending", "revision": SearchJob.revision + 1, "attempts": 0,
-                "retry_at": None, "error": None, "updated_at": utcnow(),
-            }))
+        now = utcnow()
+        rows = [{"item_id": item_id, "status": "pending", "revision": 1, "updated_at": now} for item_id in ids]
+        stmt = dialect_insert(connection.dialect.name, SearchJob).values(rows)
+        connection.execute(stmt.on_conflict_do_update(
+            index_elements=[SearchJob.item_id],
+            set_={
+                "status": "pending",
+                "revision": SearchJob.revision + 1,
+                "attempts": 0,
+                "retry_at": None,
+                "error": None,
+                "updated_at": now,
+            },
+        ))
 
     @event.listens_for(Session, "after_rollback")
     def discard_changes(session):
